@@ -1,14 +1,18 @@
-# Welcome to your CDK TypeScript project
+# ゼロから作る本番レベルのAWS鉄板アーキテクチャ 25日間 (AWS CDK)
 
-This is a blank project for CDK development with TypeScript.
+Qiitaアドベントカレンダー「ゼロから作るAWS構成 25日間」の公開コードリポジトリです。
+AWS CDK (TypeScript) を使用し、1日目から25日目にかけて段階的に本番レベルのインフラ構成を構築していきます。
 
-The `cdk.json` file tells the CDK Toolkit how to execute your app.
+## ブランチ構成・使い方
 
-## Useful commands
+各日の記事に対応する完成コードを、日付ごとのブランチ（`day01` 〜 `day25`）で管理しています。
+特定の日のコードを手元で確認したい場合は、該当ブランチをチェックアウトしてください。
 
-* `npm run build`   type-check the project
-* `npm run watch`   watch for changes and type-check
-* `npm run test`    perform the jest unit tests
-* `npx cdk deploy`  deploy this stack to your default AWS account/region
-* `npx cdk diff`    compare deployed stack with current state
-* `npx cdk synth`   emits the synthesized CloudFormation template
+```bash
+git clone [https://github.com/](https://github.com/)<ご自身のユーザー名>/aws-ensure-architecture.git
+cd aws-ensure-architecture
+
+# 例: 2日目（VPC構築）のコードを確認する場合
+git fetch origin
+git checkout day02
+```
