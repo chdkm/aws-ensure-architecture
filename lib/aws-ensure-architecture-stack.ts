@@ -1,6 +1,7 @@
 import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
-import * as ec2 from 'aws-cdk-lib/aws-ec2'; // 追加
+import * as ec2 from 'aws-cdk-lib/aws-ec2';
+import * as iam from 'aws-cdk-lib/aws-iam';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -37,6 +38,29 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // =================================================================
     // Day 3: IAM Roles & Policies
     // =================================================================
+
+    // 1. ECSタスク実行ロール (Task Execution Role)
+    // 役割: AWSの裏側のエージェントが、コンテナイメージをECRからPullしたり、ログをCloudWatchに書き出すための権限
+    const ecsTaskExecutionRole = new iam.Role(this, 'EcsTaskExecutionRole', {
+      roleName: 'ensure-ecs-task-execution-role',
+      assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+      managedPolicies: [
+        // AWSが用意している標準のECS実行用ポリシーをアタッチ
+        iam.ManagedPolicy.fromAwsManagedPolicyName('service-role/AmazonECSTaskExecutionRolePolicy'),
+      ],
+    });
+
+    // 2. ECSタスクロール (Task Role)
+    // 役割: コンテナ内で動くアプリケーション自体が、他のAWSサービス（S3やDynamoDBなど）を操作するための権限
+    const ecsTaskRole = new iam.Role(this, 'EcsTaskRole', {
+      roleName: 'ensure-ecs-task-role',
+      assumedBy: new iam.ServicePrincipal('ecs-tasks.amazonaws.com'),
+    });
+
+    // 【最小権限の実践】
+    // タスクロールは初期状態では「権限ゼロ」にしておきます。
+    // 今後、S3やRDS Proxyなどのリソースを作成した際に、
+    // s3Bucket.grantReadWrite(ecsTaskRole) のように必要な権限だけを都度ピンポイントで追加していきます。
 
     // =================================================================
     // Day 4: Static Hosting (S3, CloudFront, OAC)
