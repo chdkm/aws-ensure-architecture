@@ -2,6 +2,10 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
+// 今回追加するモジュール
+import * as s3 from 'aws-cdk-lib/aws-s3';
+import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
+import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -66,6 +70,28 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // Day 4: Static Hosting (S3, CloudFront, OAC)
     // =================================================================
 
+    // 1. フロントエンド配置用のS3バケットを作成
+    const frontendBucket = new s3.Bucket(this, 'FrontendBucket', {
+      // バケット名は全世界で一意である必要があるため、アカウントIDなどを末尾に付与する
+      bucketName: `ensure-frontend-${this.account}-${this.region}`,
+      encryption: s3.BucketEncryption.S3_MANAGED,
+      blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL, // パブリックアクセスを完全ブロック
+      
+      // 【実務注意】本番環境ではRETAIN（保持）にしますが、本連載の検証環境では
+      // スタック削除時にバケットごと綺麗に消せるように設定しておきます
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+      autoDeleteObjects: true, 
+    });
+
+    // 2. CloudFront ディストリビューションの作成（OACを利用）
+    const distribution = new cloudfront.Distribution(this, 'FrontendDistribution', {
+      defaultBehavior: {
+        // withOriginAccessControl() を使うことで、面倒なOACの作成とS3バケットポリシーへの権限付与をCDKが自動でやってくれる
+        origin: origins.S3BucketOrigin.withOriginAccessControl(frontendBucket),
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+      },
+      defaultRootObject: 'index.html',
+    });
     // =================================================================
     // Day 5 - 8: Serverless API & Auth (API Gateway, Lambda, DynamoDB, Cognito)
     // =================================================================
