@@ -2,10 +2,16 @@ import * as cdk from 'aws-cdk-lib';
 import { Construct } from 'constructs';
 import * as ec2 from 'aws-cdk-lib/aws-ec2';
 import * as iam from 'aws-cdk-lib/aws-iam';
-// 今回追加するモジュール
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
+// 今回追加するモジュール
+import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
+import * as lambda from 'aws-cdk-lib/aws-lambda';
+import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
+import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
+import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
+import * as path from 'path';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -95,6 +101,60 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // =================================================================
     // Day 5 - 8: Serverless API & Auth (API Gateway, Lambda, DynamoDB, Cognito)
     // =================================================================
+
+    // 1. DynamoDBテーブルの作成 (Day 6の設計に基づくシングルテーブル)
+    const appTable = new dynamodb.Table(this, 'EnsureAppTable', {
+      tableName: `ensure-app-table-${this.region}`,
+      partitionKey: { name: 'PK', type: dynamodb.AttributeType.STRING },
+      sortKey: { name: 'SK', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST, // アクセス時のみ課金されるオンデマンドモード
+      removalPolicy: cdk.RemovalPolicy.DESTROY, // 検証用: スタック削除時にテーブルも消す
+    });
+
+    // 2. Lambda関数の作成 (パフォーマンス最適化設定)
+    const apiHandler = new lambdaNodejs.NodejsFunction(this, 'ApiHandler', {
+      functionName: 'ensure-api-handler',
+      entry: path.join(__dirname, '../src/handlers/hello.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      memorySize: 256, // コールドスタート対策とコストのバランス
+      environment: {
+        TABLE_NAME: appTable.tableName, // LambdaからDBの名前を参照できるようにする
+      },
+      bundling: {
+        minify: true, // コードを圧縮して起動を高速化
+        sourceMap: true,
+      },
+    });
+
+    // 3. 【Day 3の伏線回収】LambdaにDynamoDBの読み書き権限を付与 (最小権限の原則)
+    appTable.grantReadWriteData(apiHandler);
+
+    // 4. API Gateway (HTTP API) の作成とLambdaの統合 (Day 5の設計に基づく)
+    const httpApi = new apigwv2.HttpApi(this, 'EnsureHttpApi', {
+      apiName: 'ensure-http-api',
+      // CORS設定 (CloudFront経由に統一する前段階として開発用に開けておく)
+      corsPreflight: {
+        allowOrigins: ['*'],
+        allowMethods: [apigwv2.CorsHttpMethod.ANY],
+      },
+    });
+
+    // Lambdaプロキシ統合
+    const lambdaIntegration = new HttpLambdaIntegration('LambdaIntegration', apiHandler);
+
+    // 全てのパス (/{proxy+}) をLambdaに流すルーティング
+    httpApi.addRoutes({
+      path: '/{proxy+}',
+      methods: [apigwv2.HttpMethod.ANY],
+      integration: lambdaIntegration,
+    });
+
+    // デプロイ後、動作確認用にAPIのURLを出力する
+    new cdk.CfnOutput(this, 'HttpApiUrl', {
+      value: httpApi.url ?? 'Something went wrong',
+      description: 'The URL of the HTTP API',
+    });
 
     // =================================================================
     // Day 9 - 13: Event-Driven & Async (SQS, SNS, EventBridge, Step Functions)
