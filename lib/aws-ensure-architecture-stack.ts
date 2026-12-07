@@ -5,12 +5,14 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
-// 今回追加するモジュール
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
+// 今回追加するモジュール
+import * as cognito from 'aws-cdk-lib/aws-cognito';
+import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import * as path from 'path';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
@@ -102,59 +104,78 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // Day 5 - 8: Serverless API & Auth (API Gateway, Lambda, DynamoDB, Cognito)
     // =================================================================
 
-    // 1. DynamoDBテーブルの作成 (Day 6の設計に基づくシングルテーブル)
+    // [Day 8 追加]: 1. Cognito ユーザープールの作成
+    const userPool = new cognito.UserPool(this, 'EnsureUserPool', {
+      userPoolName: 'ensure-user-pool',
+      selfSignUpEnabled: true, // ユーザー自身のサインアップを許可
+      signInAliases: { email: true }, // メールアドレスでログイン
+      passwordPolicy: {
+        minLength: 8,
+        requireLowercase: true,
+        requireUppercase: true,
+        requireDigits: true,
+      },
+      removalPolicy: cdk.RemovalPolicy.DESTROY, // 検証用
+    });
+
+    // [Day 8 追加]: 2. アプリケーションクライアントの作成
+    const userPoolClient = userPool.addClient('EnsureAppClient', {
+      userPoolClientName: 'ensure-spa-client',
+      authFlows: {
+        userSrp: true, // パスワードをネットワークに流さない安全な認証フロー
+      },
+    });
+
+    // (Day 7 実装): DynamoDBテーブルの作成
     const appTable = new dynamodb.Table(this, 'EnsureAppTable', {
       tableName: `ensure-app-table-${this.region}`,
       partitionKey: { name: 'PK', type: dynamodb.AttributeType.STRING },
       sortKey: { name: 'SK', type: dynamodb.AttributeType.STRING },
-      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST, // アクセス時のみ課金されるオンデマンドモード
-      removalPolicy: cdk.RemovalPolicy.DESTROY, // 検証用: スタック削除時にテーブルも消す
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
-    // 2. Lambda関数の作成 (パフォーマンス最適化設定)
+    // (Day 7 実装): Lambda関数の作成
     const apiHandler = new lambdaNodejs.NodejsFunction(this, 'ApiHandler', {
       functionName: 'ensure-api-handler',
       entry: path.join(__dirname, '../src/handlers/hello.ts'),
       handler: 'handler',
       runtime: lambda.Runtime.NODEJS_20_X,
-      memorySize: 256, // コールドスタート対策とコストのバランス
-      environment: {
-        TABLE_NAME: appTable.tableName, // LambdaからDBの名前を参照できるようにする
-      },
-      bundling: {
-        minify: true, // コードを圧縮して起動を高速化
-        sourceMap: true,
-      },
+      memorySize: 256,
+      environment: { TABLE_NAME: appTable.tableName },
+      bundling: { minify: true, sourceMap: true },
     });
-
-    // 3. 【Day 3の伏線回収】LambdaにDynamoDBの読み書き権限を付与 (最小権限の原則)
     appTable.grantReadWriteData(apiHandler);
 
-    // 4. API Gateway (HTTP API) の作成とLambdaの統合 (Day 5の設計に基づく)
+    // (Day 7 実装): API Gateway (HTTP API) の作成
     const httpApi = new apigwv2.HttpApi(this, 'EnsureHttpApi', {
       apiName: 'ensure-http-api',
-      // CORS設定 (CloudFront経由に統一する前段階として開発用に開けておく)
       corsPreflight: {
         allowOrigins: ['*'],
         allowMethods: [apigwv2.CorsHttpMethod.ANY],
+        allowHeaders: ['Authorization', 'Content-Type'], // JWTを送るためAuthorizationヘッダーを許可
       },
     });
 
-    // Lambdaプロキシ統合
+    // [Day 8 追加]: 3. JWTオーソライザーの作成
+    const jwtAuthorizer = new HttpJwtAuthorizer('EnsureJwtAuthorizer', userPool.userPoolProviderUrl, {
+      jwtAudience: [userPoolClient.userPoolClientId],
+    });
+
+    // (Day 7 実装): ルーティングの設定 (Day 8: authorizerを追加)
     const lambdaIntegration = new HttpLambdaIntegration('LambdaIntegration', apiHandler);
 
-    // 全てのパス (/{proxy+}) をLambdaに流すルーティング
     httpApi.addRoutes({
       path: '/{proxy+}',
       methods: [apigwv2.HttpMethod.ANY],
       integration: lambdaIntegration,
+      authorizer: jwtAuthorizer, // ★ここに1行追加するだけでAPIが保護される
     });
 
-    // デプロイ後、動作確認用にAPIのURLを出力する
-    new cdk.CfnOutput(this, 'HttpApiUrl', {
-      value: httpApi.url ?? 'Something went wrong',
-      description: 'The URL of the HTTP API',
-    });
+    // デプロイ後、動作確認用に各種URL・IDを出力する
+    new cdk.CfnOutput(this, 'HttpApiUrl', { value: httpApi.url ?? '' });
+    new cdk.CfnOutput(this, 'UserPoolId', { value: userPool.userPoolId });
+    new cdk.CfnOutput(this, 'UserPoolClientId', { value: userPoolClient.userPoolClientId });
 
     // =================================================================
     // Day 9 - 13: Event-Driven & Async (SQS, SNS, EventBridge, Step Functions)
