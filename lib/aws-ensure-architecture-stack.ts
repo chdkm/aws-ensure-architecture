@@ -5,12 +5,14 @@ import * as iam from 'aws-cdk-lib/aws-iam';
 import * as s3 from 'aws-cdk-lib/aws-s3';
 import * as cloudfront from 'aws-cdk-lib/aws-cloudfront';
 import * as origins from 'aws-cdk-lib/aws-cloudfront-origins';
-// 今回追加するモジュール
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as lambdaNodejs from 'aws-cdk-lib/aws-lambda-nodejs';
 import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
+// (既存のimportはそのまま維持)
+import * as sqs from 'aws-cdk-lib/aws-sqs';
+import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as path from 'path';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
@@ -159,6 +161,46 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // =================================================================
     // Day 9 - 13: Event-Driven & Async (SQS, SNS, EventBridge, Step Functions)
     // =================================================================
+
+    // [Day 9 追加]: 1. デッドレターキュー (DLQ) の作成
+    const deadLetterQueue = new sqs.Queue(this, 'EnsureDeadLetterQueue', {
+      queueName: 'ensure-async-dlq',
+      retentionPeriod: cdk.Duration.days(14), // 調査用に最大14日間保持
+    });
+
+    // [Day 9 追加]: 2. メインのSQSキューの作成
+    const mainQueue = new sqs.Queue(this, 'EnsureMainQueue', {
+      queueName: 'ensure-async-queue',
+      visibilityTimeout: cdk.Duration.seconds(180), // Lambdaタイムアウト(30秒) × 6倍
+      deadLetterQueue: {
+        queue: deadLetterQueue,
+        maxReceiveCount: 3, // 3回処理に失敗したらDLQへ移動
+      },
+    });
+
+    // [Day 9 追加]: 3. 既存のAPI用Lambda (apiHandler) に、キューへの送信権限を付与
+    // （※最小権限の原則：送信権限のみをピンポイントで付与）
+    mainQueue.grantSendMessages(apiHandler);
+    apiHandler.addEnvironment('QUEUE_URL', mainQueue.queueUrl);
+
+    // [Day 9 追加]: 4. 非同期処理を実行するワーカーLambdaの作成
+    const workerHandler = new lambdaNodejs.NodejsFunction(this, 'WorkerHandler', {
+      functionName: 'ensure-worker-handler',
+      entry: path.join(__dirname, '../src/handlers/worker.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(30), // SQSの可視性タイムアウトと整合させる
+      memorySize: 256,
+      bundling: { minify: true, sourceMap: true },
+    });
+
+    // [Day 9 追加]: 5. SQSをトリガーとしてワーカーLambdaを起動する設定（イベントソースマッピング）
+    workerHandler.addEventSource(
+      new SqsEventSource(mainQueue, {
+        batchSize: 10, // 一度に最大10件のメッセージをまとめて処理
+        reportBatchItemFailures: true, // 部分的なバッチ失敗（Partial Batch Response）を有効化
+      })
+    );
 
     // =================================================================
     // Day 15 - 21: Container & Database (ECS Fargate, ALB, Aurora, ElastiCache)
