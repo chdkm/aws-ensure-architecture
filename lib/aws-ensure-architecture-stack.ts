@@ -12,10 +12,12 @@ import * as apigwv2 from 'aws-cdk-lib/aws-apigatewayv2';
 import { HttpLambdaIntegration } from 'aws-cdk-lib/aws-apigatewayv2-integrations';
 import * as cognito from 'aws-cdk-lib/aws-cognito';
 import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
-// (既存のimportはそのまま維持)
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as path from 'path';
+// (既存のimportはそのまま維持)
+import * as sns from 'aws-cdk-lib/aws-sns';
+import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -220,6 +222,67 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       new SqsEventSource(mainQueue, {
         batchSize: 10, // 一度に最大10件のメッセージをまとめて処理
         reportBatchItemFailures: true, // 部分的なバッチ失敗（Partial Batch Response）を有効化
+      })
+    );
+
+    // =================================================================
+    // [Day 10 追加]: SNS + SQS ファンアウト構成
+    // =================================================================
+
+    // 1. イベント配信のハブとなるSNSトピックを作成
+    const eventTopic = new sns.Topic(this, 'EnsureEventTopic', {
+      topicName: 'ensure-event-topic',
+    });
+
+    // 2. API用Lambda (apiHandler) にSNSトピックへの発行権限（Publish）を付与
+    eventTopic.grantPublish(apiHandler);
+    apiHandler.addEnvironment('EVENT_TOPIC_ARN', eventTopic.topicArn);
+
+    // 3. 2つ目のサブスクライバー用リソース（分析・集計用キュー＆DLQ）
+    const analyticsDlq = new sqs.Queue(this, 'EnsureAnalyticsDlq', {
+      queueName: 'ensure-analytics-dlq',
+      retentionPeriod: cdk.Duration.days(14),
+    });
+
+    const analyticsQueue = new sqs.Queue(this, 'EnsureAnalyticsQueue', {
+      queueName: 'ensure-analytics-queue',
+      visibilityTimeout: cdk.Duration.seconds(180),
+      deadLetterQueue: {
+        queue: analyticsDlq,
+        maxReceiveCount: 3,
+      },
+    });
+
+    // 4. 分析ワーカー用Lambdaの作成とイベントソースマッピング
+    const analyticsWorkerHandler = new lambdaNodejs.NodejsFunction(this, 'AnalyticsWorkerHandler', {
+      functionName: 'ensure-analytics-worker-handler',
+      entry: path.join(__dirname, '../src/handlers/analytics-worker.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(30),
+      memorySize: 256,
+      bundling: { minify: true, sourceMap: true },
+    });
+
+    analyticsWorkerHandler.addEventSource(
+      new SqsEventSource(analyticsQueue, {
+        batchSize: 10,
+        reportBatchItemFailures: true,
+      })
+    );
+
+    // 5. SNSトピックに2つのSQSキューをサブスクライブ（ファンアウト）
+    // rawMessageDelivery: true にすることで、SNS特有のラッパーJSONを省き、
+    // 元のメッセージをそのままSQSへ届けることができる（実務の定番設定）
+    eventTopic.addSubscription(
+      new snsSubscriptions.SqsSubscription(mainQueue, {
+        rawMessageDelivery: true,
+      })
+    );
+
+    eventTopic.addSubscription(
+      new snsSubscriptions.SqsSubscription(analyticsQueue, {
+        rawMessageDelivery: true,
       })
     );
 
