@@ -15,9 +15,11 @@ import { HttpJwtAuthorizer } from 'aws-cdk-lib/aws-apigatewayv2-authorizers';
 import * as sqs from 'aws-cdk-lib/aws-sqs';
 import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as path from 'path';
-// (既存のimportはそのまま維持)
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
+// (既存のimportはそのまま維持)
+import * as events from 'aws-cdk-lib/aws-events';
+import * as targets from 'aws-cdk-lib/aws-events-targets';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -285,6 +287,51 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
         rawMessageDelivery: true,
       })
     );
+
+    // =================================================================
+    // [Day 11 追加]: EventBridge (イベントルーティング & 定期バッチ実行)
+    // =================================================================
+
+    // 1. アプリケーション専用のカスタムイベントバスを作成
+    // （※デフォルトバスと分けることで、AWS標準イベントと自前アプリのイベントが混ざるのを防ぐ）
+    const eventBus = new events.EventBus(this, 'EnsureEventBus', {
+      eventBusName: 'ensure-event-bus',
+    });
+
+    // API用Lambda (apiHandler) にイベント発行権限（PutEvents）を付与
+    eventBus.grantPutEventsTo(apiHandler);
+    apiHandler.addEnvironment('EVENT_BUS_NAME', eventBus.eventBusName);
+
+    // 2. イベントルーティングルールの作成
+    // 例: sourceが 'ensure.app.order' かつ detailTypeが 'OrderCreated' のイベントだけを mainQueue へ流す
+    new events.Rule(this, 'OrderCreatedRule', {
+      ruleName: 'ensure-order-created-rule',
+      eventBus,
+      eventPattern: {
+        source: ['ensure.app.order'],
+        detailType: ['OrderCreated'],
+      },
+      targets: [new targets.SqsQueue(mainQueue)],
+    });
+
+    // 3. 定期バッチ用Lambdaの作成
+    const batchWorkerHandler = new lambdaNodejs.NodejsFunction(this, 'BatchWorkerHandler', {
+      functionName: 'ensure-batch-worker-handler',
+      entry: path.join(__dirname, '../src/handlers/batch-worker.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(60),
+      memorySize: 256,
+      bundling: { minify: true, sourceMap: true },
+    });
+
+    // 4. スケジュール実行ルール（Cron）の作成
+    // 注意: EventBridge RuleのCronはUTC基準。日本時間(JST)の深夜3:00は UTC 18:00 となる
+    new events.Rule(this, 'DailyBatchRule', {
+      ruleName: 'ensure-daily-batch-rule',
+      schedule: events.Schedule.cron({ minute: '0', hour: '18' }),
+      targets: [new targets.LambdaFunction(batchWorkerHandler)],
+    });
 
     // =================================================================
     // Day 15 - 21: Container & Database (ECS Fargate, ALB, Aurora, ElastiCache)
