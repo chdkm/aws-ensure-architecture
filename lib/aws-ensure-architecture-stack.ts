@@ -19,9 +19,12 @@ import * as sns from 'aws-cdk-lib/aws-sns';
 import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
-// (既存のimportはそのまま維持)
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as sfnTasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
+// (既存のimportはそのまま維持)
+import * as ecs from 'aws-cdk-lib/aws-ecs';
+import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
+import * as logs from 'aws-cdk-lib/aws-logs';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -420,8 +423,82 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     apiHandler.addEnvironment('STATE_MACHINE_ARN', orderStateMachine.stateMachineArn);
   
     // =================================================================
-    // Day 15 - 21: Container & Database (ECS Fargate, ALB, Aurora, ElastiCache)
+    // Day 14 - 20: Container & DB Layer (ECS Fargate, ALB, Aurora, RDS Proxy, ElastiCache)
     // =================================================================
+
+    // 1. ECSクラスターの作成
+    const cluster = new ecs.Cluster(this, 'EnsureEcsCluster', {
+      clusterName: 'ensure-ecs-cluster',
+      vpc, // Day 2で作成した3層VPCを指定
+      containerInsights: true, // CPU/メモリ等のメトリクス可視化を有効化
+    });
+
+    // 2. コンテナログ用のCloudWatch Logsグループを作成
+    const ecsLogGroup = new logs.LogGroup(this, 'EnsureEcsLogGroup', {
+      logGroupName: '/ecs/ensure-app',
+      retention: logs.RetentionDays.ONE_WEEK, // ログの無期限肥大化（コスト増）を防ぐ
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    // 3. Fargateタスク定義の作成（Day 3の2つのIAMロールをここで紐付け）
+    const taskDefinition = new ecs.FargateTaskDefinition(this, 'EnsureTaskDef', {
+      family: 'ensure-app-task',
+      cpu: 256, // 0.25 vCPU
+      memoryLimitMiB: 512, // 0.5 GB
+      executionRole: ecsTaskExecutionRole, // コンテナ起動・ログ出力用の裏方ロール
+      taskRole: ecsTaskRole, // アプリケーション本体がAWSリソースを触るロール
+    });
+
+    // コンテナイメージの追加（検証用としてAWS公式の軽量Nginxイメージを使用）
+    taskDefinition.addContainer('AppContainer', {
+      image: ecs.ContainerImage.fromRegistry('public.ecr.aws/nginx/nginx:alpine'),
+      portMappings: [{ containerPort: 80 }],
+      logging: ecs.LogDrivers.awsLogs({
+        streamPrefix: 'ensure-app',
+        logGroup: ecsLogGroup,
+      }),
+    });
+
+    // 4. ECSサービスの作成（Private SubnetにマルチAZ配置）
+    const ecsService = new ecs.FargateService(this, 'EnsureEcsService', {
+      serviceName: 'ensure-app-service',
+      cluster,
+      taskDefinition,
+      desiredCount: 2, // 高可用性のため2つのAZに分散配置
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }, // Private Subnetを指定
+      assignPublicIp: false, // 外部から直接アクセスさせない
+      circuitBreaker: { rollback: true }, // デプロイ失敗時に自動で前の正常版へロールバック
+    });
+
+    // 5. ALB（Application Load Balancer）の作成（Public Subnetに配置）
+    const alb = new elbv2.ApplicationLoadBalancer(this, 'EnsureAlb', {
+      loadBalancerName: 'ensure-app-alb',
+      vpc,
+      internetFacing: true,
+      vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC }, // Public Subnetを指定
+    });
+
+    // 6. リスナーとターゲットグループの設定（ALB -> ECSのルーティング）
+    const listener = alb.addListener('HttpListener', {
+      port: 80,
+      open: true, // インターネットからの80番ポートアクセスを許可
+    });
+
+    listener.addTargets('EcsTargets', {
+      port: 80,
+      targets: [ecsService],
+      healthCheck: {
+        path: '/',
+        interval: cdk.Duration.seconds(30),
+        healthyHttpCodes: '200',
+      },
+    });
+
+    // デプロイ後、動作確認用にALBのDNS名を出力する
+    new cdk.CfnOutput(this, 'AlbDnsName', {
+      value: alb.loadBalancerDnsName,
+      description: 'The DNS name of the Application Load Balancer',
+    });
 
     // =================================================================
     // Day 24 - 25: Security & Observability (WAF, CloudWatch)
