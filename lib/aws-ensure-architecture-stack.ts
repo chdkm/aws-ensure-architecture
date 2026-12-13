@@ -17,9 +17,11 @@ import { SqsEventSource } from 'aws-cdk-lib/aws-lambda-event-sources';
 import * as path from 'path';
 import * as sns from 'aws-cdk-lib/aws-sns';
 import * as snsSubscriptions from 'aws-cdk-lib/aws-sns-subscriptions';
-// (既存のimportはそのまま維持)
 import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
+// (既存のimportはそのまま維持)
+import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
+import * as sfnTasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -332,7 +334,91 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       schedule: events.Schedule.cron({ minute: '0', hour: '18' }),
       targets: [new targets.LambdaFunction(batchWorkerHandler)],
     });
+    
+    // =================================================================
+    // [Day 13 追加]: AWS Step Functions (業務ワークフローのオーケストレーション)
+    // =================================================================
 
+    // 1. 決済処理用Lambdaの作成
+    const paymentHandler = new lambdaNodejs.NodejsFunction(this, 'PaymentHandler', {
+      functionName: 'ensure-payment-handler',
+      entry: path.join(__dirname, '../src/handlers/payment.ts'),
+      handler: 'handler',
+      runtime: lambda.Runtime.NODEJS_20_X,
+      timeout: cdk.Duration.seconds(15),
+      memorySize: 256,
+      bundling: { minify: true, sourceMap: true },
+    });
+
+    // 2. 失敗時の終了ステートと補償・通知タスクの定義
+    const orderFailed = new sfn.Fail(this, 'OrderFailed', {
+      error: 'OrderProcessingFailed',
+      cause: 'Payment failed after retries',
+    });
+
+    // 決済失敗時にSQSへ失敗イベントを積むタスク（補償処理・アラート通知の起点）
+    const notifyFailureTask = new sfnTasks.SqsSendMessage(this, 'HandlePaymentFailure', {
+      queue: mainQueue,
+      messageBody: sfn.TaskInput.fromJsonPathAt('$'),
+    }).next(orderFailed);
+
+    // 3. 決済Lambdaを呼び出すタスクの定義（リトライ ＆ エラー分岐付き）
+    const processPaymentTask = new sfnTasks.LambdaInvoke(this, 'ProcessPayment', {
+      lambdaFunction: paymentHandler,
+      // 元の入力データ（orderId等）を消さずに、Lambdaの返り値だけを $.paymentResult に格納する
+      resultPath: '$.paymentResult',
+      payloadResponseOnly: true,
+    });
+
+    // 一時的なエラーに対する指数バックオフリトライ設定
+    processPaymentTask.addRetry({
+      errors: ['States.TaskFailed'],
+      interval: cdk.Duration.seconds(2),
+      maxAttempts: 3,
+      backoffRate: 2.0, // 2秒 -> 4秒 -> 8秒 と間隔を広げてリトライ
+    });
+
+    // リトライ上限を超えた場合はエラー分岐（Catch）へ遷移させる
+    processPaymentTask.addCatch(notifyFailureTask, {
+      resultPath: '$.errorInfo',
+    });
+
+    // 4. 【Lambdaレス統合】DynamoDBへ直接注文データを書き込むタスク
+    const saveOrderTask = new sfnTasks.DynamoPutItem(this, 'SaveOrderToDynamoDB', {
+      table: appTable,
+      item: {
+        PK: sfnTasks.DynamoAttributeValue.fromString(
+          sfn.JsonPath.format('USER#{}', sfn.JsonPath.stringAt('$.userId'))
+        ),
+        SK: sfnTasks.DynamoAttributeValue.fromString(
+          sfn.JsonPath.format('ORDER#{}', sfn.JsonPath.stringAt('$.orderId'))
+        ),
+        transactionId: sfnTasks.DynamoAttributeValue.fromString(
+          sfn.JsonPath.stringAt('$.paymentResult.transactionId')
+        ),
+        status: sfnTasks.DynamoAttributeValue.fromString('CONFIRMED'),
+      },
+      resultPath: '$.dynamoResult',
+    });
+
+    const orderSucceeded = new sfn.Succeed(this, 'OrderSucceeded');
+
+    // 5. ステート（処理の流れ）を繋いでステートマシンを構築
+    const workflowDefinition = processPaymentTask
+      .next(saveOrderTask)
+      .next(orderSucceeded);
+
+    const orderStateMachine = new sfn.StateMachine(this, 'EnsureOrderStateMachine', {
+      stateMachineName: 'ensure-order-state-machine',
+      definitionBody: sfn.DefinitionBody.fromChainable(workflowDefinition),
+      stateMachineType: sfn.StateMachineType.STANDARD, // 厳密に1回実行＆履歴可視化
+      timeout: cdk.Duration.minutes(5),
+    });
+
+    // 6. API用Lambda (apiHandler) にステートマシン起動権限を付与（最小権限）
+    orderStateMachine.grantStartExecution(apiHandler);
+    apiHandler.addEnvironment('STATE_MACHINE_ARN', orderStateMachine.stateMachineArn);
+  
     // =================================================================
     // Day 15 - 21: Container & Database (ECS Fargate, ALB, Aurora, ElastiCache)
     // =================================================================
