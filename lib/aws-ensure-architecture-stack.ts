@@ -21,10 +21,11 @@ import * as events from 'aws-cdk-lib/aws-events';
 import * as targets from 'aws-cdk-lib/aws-events-targets';
 import * as sfn from 'aws-cdk-lib/aws-stepfunctions';
 import * as sfnTasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
-// (既存のimportはそのまま維持)
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
+// (既存のimportはそのまま維持)
+import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -449,7 +450,27 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       taskRole: ecsTaskRole, // アプリケーション本体がAWSリソースを触るロール
     });
 
-    // コンテナイメージの追加（検証用としてAWS公式の軽量Nginxイメージを使用）
+    // =================================================================
+    // [Day 15 追加]: 1. アプリケーション用シークレットの作成
+    // =================================================================
+    // 人間がパスワードを手書きせず、AWS側で安全なランダム文字列をJSON形式で自動生成する
+    const appSecret = new secretsmanager.Secret(this, 'EnsureAppSecret', {
+      secretName: 'ensure/app/config',
+      description: 'Application secret keys for Ensure ECS service',
+      generateSecretString: {
+        secretStringTemplate: JSON.stringify({
+          appName: 'ensure-app',
+        }),
+        generateStringKey: 'apiKey', // {"appName": "ensure-app", "apiKey": "<自動生成された安全な文字列>"} が作られる
+        excludePunctuation: true, // 環境変数やURLで扱いにくい記号を除外
+        passwordLength: 32,
+      },
+      removalPolicy: cdk.RemovalPolicy.DESTROY, // 検証用: スタック削除時に即時削除可能にする
+    });
+
+    // =================================================================
+    // [Day 14 の定義を更新]: 2. 既存のコンテナ定義に secrets を追記
+    // =================================================================
     taskDefinition.addContainer('AppContainer', {
       image: ecs.ContainerImage.fromRegistry('public.ecr.aws/nginx/nginx:alpine'),
       portMappings: [{ containerPort: 80 }],
@@ -457,6 +478,10 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
         streamPrefix: 'ensure-app',
         logGroup: ecsLogGroup,
       }),
+      // ★[Day 15 追記]: Secrets Managerの特定キー（apiKey）だけを環境変数 APP_API_KEY として注入
+      secrets: {
+        APP_API_KEY: ecs.Secret.fromSecretsManager(appSecret, 'apiKey'),
+      },
     });
 
     // 4. ECSサービスの作成（Private SubnetにマルチAZ配置）
