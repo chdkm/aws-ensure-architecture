@@ -24,8 +24,9 @@ import * as sfnTasks from 'aws-cdk-lib/aws-stepfunctions-tasks';
 import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
-// (既存のimportはそのまま維持)
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
+// 既存のimportに以下を追加
+import * as rds from 'aws-cdk-lib/aws-rds';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -524,6 +525,55 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       value: alb.loadBalancerDnsName,
       description: 'The DNS name of the Application Load Balancer',
     });
+
+    // =================================================================
+    // [Day 16 追加]: Amazon Aurora (PostgreSQL / Serverless v2) の構築
+    // =================================================================
+
+    // 1. Aurora PostgreSQL クラスターの作成（Isolated Subnet に配置）
+    const dbCluster = new rds.DatabaseCluster(this, 'EnsureAuroraCluster', {
+      clusterIdentifier: 'ensure-aurora-cluster',
+      engine: rds.DatabaseClusterEngine.auroraPostgres({
+        // ※CDKのバージョンによって利用可能な最新パッチバージョンは異なります
+        version: rds.AuroraPostgresEngineVersion.VER_16_4,
+      }),
+      // ★[Day 15の伏線回収]: パスワードを自動生成し、Secrets Managerへ安全に格納する
+      credentials: rds.Credentials.fromGeneratedSecret('postgres', {
+        secretName: 'ensure/db/credentials',
+      }),
+      defaultDatabaseName: 'ensure_app_db',
+      vpc,
+      // ★[Day 2の伏線回収]: インターネットから完全に隔離された Isolated Subnet に配置
+      vpcSubnets: {
+        subnetType: ec2.SubnetType.PRIVATE_ISOLATED,
+      },
+      // Serverless v2 による自動スケーリング設定（最小0.5 ACU 〜 最大2.0 ACU）
+      serverlessV2MinCapacity: 0.5,
+      serverlessV2MaxCapacity: 2,
+      writer: rds.ClusterInstance.serverlessV2('WriterInstance'),
+      readers: [
+        // 高可用性（マルチAZ）のためリーダーインスタンスを1台配置
+        rds.ClusterInstance.serverlessV2('ReaderInstance', {
+          scaleWithWriter: true,
+        }),
+      ],
+      storageEncrypted: true, // 保存データの暗号化を強制（本番必須）
+      // 【実務注意】本番環境では RETAIN / SNAPSHOT にしますが、検証環境では削除可能にしておきます
+      removalPolicy: cdk.RemovalPolicy.DESTROY,
+    });
+
+    // 2. 【最小権限のネットワーク設計】ECS Fargateからのみ 5432番ポート（PostgreSQL）を許可
+    dbCluster.connections.allowDefaultPortFrom(
+      ecsService,
+      'Allow ECS Fargate service to connect to Aurora PostgreSQL'
+    );
+
+    // 3. 接続先エンドポイントとシークレットARNを出力
+    new cdk.CfnOutput(this, 'AuroraClusterEndpoint', {
+      value: dbCluster.clusterEndpoint.hostname,
+      description: 'The writer endpoint of the Aurora PostgreSQL cluster',
+    });
+
 
     // =================================================================
     // Day 24 - 25: Security & Observability (WAF, CloudWatch)
