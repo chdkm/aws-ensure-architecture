@@ -25,8 +25,9 @@ import * as ecs from 'aws-cdk-lib/aws-ecs';
 import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
-// 既存のimportに以下を追加
 import * as rds from 'aws-cdk-lib/aws-rds';
+// 既存のimportに以下を追加
+import * as elasticache from 'aws-cdk-lib/aws-elasticache';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -603,6 +604,56 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       description: 'The endpoint of the Amazon RDS Proxy',
     });
 
+    // =================================================================
+    // [Day 18 追加]: Amazon ElastiCache (Redis) の構築
+    // =================================================================
+
+    // 1. ElastiCache用のセキュリティグループを作成
+    const redisSecurityGroup = new ec2.SecurityGroup(this, 'EnsureRedisSg', {
+      vpc,
+      securityGroupName: 'ensure-redis-sg',
+      description: 'Security group for ElastiCache Redis cluster',
+      allowAllOutbound: false, // 外部への不要な通信を遮断
+    });
+
+    // 2. 【最小権限のネットワーク設計】ECS Fargateからのみ 6379番ポート（Redis）を許可
+    ecsService.connections.allowTo(
+      redisSecurityGroup,
+      ec2.Port.tcp(6379),
+      'Allow ECS Fargate service to connect to ElastiCache Redis'
+    );
+
+    // 3. Isolated Subnet を指定したサブネットグループを作成
+    const redisSubnetGroup = new elasticache.CfnSubnetGroup(this, 'EnsureRedisSubnetGroup', {
+      cacheSubnetGroupName: 'ensure-redis-subnet-group',
+      description: 'Subnet group for ElastiCache Redis in Isolated Subnets',
+      subnetIds: vpc.selectSubnets({
+        subnetType: ec2.SubnetType.PRIVATE_ISOLATED,
+      }).subnetIds,
+    });
+
+    // 4. ElastiCache (Redis) レプリケーショングループの作成（マルチAZ・暗号化有効）
+    const redisCluster = new elasticache.CfnReplicationGroup(this, 'EnsureRedisCluster', {
+      replicationGroupId: 'ensure-redis-cluster',
+      replicationGroupDescription: 'Production-grade ElastiCache Redis for Ensure Architecture',
+      engine: 'redis',
+      cacheNodeType: 'cache.t4g.micro', // Gravitonベースのコスパに優れたノード
+      numCacheClusters: 2, // プライマリ1 + レプリカ1 の高可用性構成
+      automaticFailoverEnabled: true, // 障害時の自動フェイルオーバーを有効化
+      multiAzEnabled: true, // 複数AZへ自動分散配置
+      atRestEncryptionEnabled: true, // 保存データの暗号化（本番必須）
+      transitEncryptionEnabled: true, // 通信経路のTLS暗号化（本番必須）
+      cacheSubnetGroupName: redisSubnetGroup.ref,
+      securityGroupIds: [redisSecurityGroup.securityGroupId],
+    });
+    // サブネットグループの作成完了を待ってからクラスターを作成する依存関係を明示
+    redisCluster.addDependency(redisSubnetGroup);
+
+    // 5. 接続先エンドポイント（プライマリ）の出力
+    new cdk.CfnOutput(this, 'RedisPrimaryEndpoint', {
+      value: redisCluster.attrPrimaryEndPointAddress,
+      description: 'The primary endpoint address of ElastiCache Redis',
+    });
 
     // =================================================================
     // Day 24 - 25: Security & Observability (WAF, CloudWatch)
