@@ -530,7 +530,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // [Day 16 追加]: Amazon Aurora (PostgreSQL / Serverless v2) の構築
     // =================================================================
 
-    // 1. Aurora PostgreSQL クラスターの作成（Isolated Subnet に配置）
+    //  Aurora PostgreSQL クラスターの作成（Isolated Subnet に配置）
     const dbCluster = new rds.DatabaseCluster(this, 'EnsureAuroraCluster', {
       clusterIdentifier: 'ensure-aurora-cluster',
       engine: rds.DatabaseClusterEngine.auroraPostgres({
@@ -562,16 +562,45 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       removalPolicy: cdk.RemovalPolicy.DESTROY,
     });
 
-    // 2. 【最小権限のネットワーク設計】ECS Fargateからのみ 5432番ポート（PostgreSQL）を許可
-    dbCluster.connections.allowDefaultPortFrom(
-      ecsService,
-      'Allow ECS Fargate service to connect to Aurora PostgreSQL'
-    );
-
-    // 3. 接続先エンドポイントとシークレットARNを出力
+    // 接続先エンドポイントとシークレットARNを出力
     new cdk.CfnOutput(this, 'AuroraClusterEndpoint', {
       value: dbCluster.clusterEndpoint.hostname,
       description: 'The writer endpoint of the Aurora PostgreSQL cluster',
+    });
+
+    // =================================================================
+    // [Day 17 追加]: Amazon RDS Proxy の構築と接続経路の統合
+    // =================================================================
+
+    // 1. Auroraクラスターに紐づく RDS Proxy を作成
+    const rdsProxy = dbCluster.addProxy('EnsureRdsProxy', {
+      dbProxyName: 'ensure-aurora-proxy',
+      // Day 16で自動生成したSecrets Managerの認証情報を参照
+      secrets: [dbCluster.secret!],
+      vpc,
+      // Auroraと同じく Isolated Subnet に配置
+      vpcSubnets: {
+        subnetType: ec2.SubnetType.PRIVATE_ISOLATED,
+      },
+      requireTLS: true, // TLS（暗号化通信）を強制（本番必須）
+      debugLogging: false, // 本番環境ではログ肥大化と機密情報出力を防ぐためfalse
+      maxConnectionsPercent: 90, // DBの最大接続数のうち90%までをProxyが管理
+      borrowTimeout: cdk.Duration.seconds(120), // コネクション取得待ちのタイムアウト
+    });
+
+    // 2. 【最小権限のネットワーク設計】
+    // Day 16の「ECS -> Aurora直接許可」は削除し、「ECS -> RDS Proxy」のみを許可する
+    // （※RDS Proxy -> Aurora 間の5432番ポート許可は addProxy() が自動生成してくれます）
+    rdsProxy.connections.allowFrom(
+      ecsService,
+      ec2.Port.tcp(5432),
+      'Allow ECS Fargate service to connect to Aurora via RDS Proxy'
+    );
+
+    // 3. 接続先エンドポイントの出力（アプリ側にはAuroraではなくProxyのエンドポイントを渡す）
+    new cdk.CfnOutput(this, 'RdsProxyEndpoint', {
+      value: rdsProxy.endpoint,
+      description: 'The endpoint of the Amazon RDS Proxy',
     });
 
 
