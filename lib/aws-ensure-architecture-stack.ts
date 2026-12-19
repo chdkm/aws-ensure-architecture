@@ -26,8 +26,9 @@ import * as elbv2 from 'aws-cdk-lib/aws-elasticloadbalancingv2';
 import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as rds from 'aws-cdk-lib/aws-rds';
-// 既存のimportに以下を追加
 import * as elasticache from 'aws-cdk-lib/aws-elasticache';
+// 既存のimportに以下を追加
+import * as wafv2 from 'aws-cdk-lib/aws-wafv2';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -505,20 +506,42 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       vpcSubnets: { subnetType: ec2.SubnetType.PUBLIC }, // Public Subnetを指定
     });
 
-    // 6. リスナーとターゲットグループの設定（ALB -> ECSのルーティング）
-    const listener = alb.addListener('HttpListener', {
-      port: 80,
-      open: true, // インターネットからの80番ポートアクセスを許可
-    });
+    // [Day 20 追加]: CloudFrontからのアクセスであることを証明するカスタムヘッダー値
+    // （※実務ではSecrets Managerや環境変数から注入します）
+    const originVerifyHeaderValue = 'ensure-cloudfront-secret-token-2026';
 
-    listener.addTargets('EcsTargets', {
+    // [Day 20 更新]: ECS用のターゲットグループを明示的に定義
+    const ecsTargetGroup = new elbv2.ApplicationTargetGroup(this, 'EnsureEcsTargetGroup', {
+      targetGroupName: 'ensure-ecs-tg',
+      vpc,
       port: 80,
+      protocol: elbv2.ApplicationProtocol.HTTP,
       targets: [ecsService],
       healthCheck: {
         path: '/',
         interval: cdk.Duration.seconds(30),
         healthyHttpCodes: '200',
       },
+    });
+
+    // 6. リスナーとターゲットグループの設定（ALB -> ECSのルーティング）
+    const listener = alb.addListener('HttpListener', {
+      port: 80,
+      open: true, // インターネットからの80番ポートアクセスを許可
+      // ★[Day 20 追加]: デフォルトアクションはすべて 403 Forbidden で遮断（ALB直叩き防止）
+      defaultAction: elbv2.ListenerAction.fixedResponse(403, {
+        contentType: 'text/plain',
+        messageBody: 'Access Denied: Direct access to ALB is forbidden.',
+      }),
+    });
+
+    // ★[Day 20 追加]: CloudFrontが付与するカスタムヘッダーが一致した場合のみECSへ転送
+    listener.addAction('AllowCloudFrontAction', {
+      priority: 10,
+      conditions: [
+        elbv2.ListenerCondition.httpHeader('X-Origin-Verify', [originVerifyHeaderValue]),
+      ],
+      action: elbv2.ListenerAction.forward([ecsTargetGroup]),
     });
 
     // デプロイ後、動作確認用にALBのDNS名を出力する
@@ -653,6 +676,114 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     new cdk.CfnOutput(this, 'RedisPrimaryEndpoint', {
       value: redisCluster.attrPrimaryEndPointAddress,
       description: 'The primary endpoint address of ElastiCache Redis',
+    });
+
+    // =================================================================
+    // [Day 20 追加]: CloudFront マルチオリジン統合 & AWS WAF
+    // =================================================================
+
+    // 1. CloudFront に `/api/*` -> API Gateway (Day 7) のルーティングを追加
+    // ※Day 4で作成した CloudFront Distribution の変数名（例: distribution）に合わせてください
+    distribution.addBehavior(
+      '/api/*',
+      new origins.HttpOrigin(cdk.Fn.parseDomainName(httpApi.apiEndpoint)),
+      {
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED, // 動的APIのためキャッシュ無効
+        // ★重要: Hostヘッダーを転送するとAPI Gatewayが403を返すため、Host以外を転送する
+        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER_EXCEPT_HOST_HEADER,
+      }
+    );
+
+    // 2. CloudFront に `/app/*` -> ALB (Day 14) のルーティングを追加
+    distribution.addBehavior(
+      '/app/*',
+      new origins.LoadBalancerV2Origin(alb, {
+        protocolPolicy: cloudfront.OriginProtocolPolicy.HTTP_ONLY,
+        // ★ALBのリスナールールと一致するカスタムヘッダーを自動付与
+        customHeaders: {
+          'X-Origin-Verify': originVerifyHeaderValue,
+        },
+      }),
+      {
+        viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
+        allowedMethods: cloudfront.AllowedMethods.ALLOW_ALL,
+        cachePolicy: cloudfront.CachePolicy.CACHING_DISABLED,
+        originRequestPolicy: cloudfront.OriginRequestPolicy.ALL_VIEWER,
+      }
+    );
+
+    // 3. AWS WAF (Web ACL) の作成（マネージドルール + レート制限）
+    // ※単一スタックで完結させるため REGIONAL スコープでALBへ適用
+    const webAcl = new wafv2.CfnWebACL(this, 'EnsureWebAcl', {
+      name: 'ensure-app-web-acl',
+      scope: 'REGIONAL',
+      defaultAction: { allow: {} },
+      visibilityConfig: {
+        cloudWatchMetricsEnabled: true,
+        metricName: 'EnsureWebAclMetric',
+        sampledRequestsEnabled: true,
+      },
+      rules: [
+        // ルール1: OWASP Top 10などの一般的なWeb攻撃を防御
+        {
+          name: 'AWSManagedRulesCommonRuleSet',
+          priority: 1,
+          overrideAction: { none: {} },
+          statement: {
+            managedRuleGroupStatement: {
+              vendorName: 'AWS',
+              name: 'AWSManagedRulesCommonRuleSet',
+            },
+          },
+          visibilityConfig: {
+            cloudWatchMetricsEnabled: true,
+            metricName: 'CommonRuleSetMetric',
+            sampledRequestsEnabled: true,
+          },
+        },
+        // ルール2: 既知の不正な入力パターン（Log4j等）を防御
+        {
+          name: 'AWSManagedRulesKnownBadInputsRuleSet',
+          priority: 2,
+          overrideAction: { none: {} },
+          statement: {
+            managedRuleGroupStatement: {
+              vendorName: 'AWS',
+              name: 'AWSManagedRulesKnownBadInputsRuleSet',
+            },
+          },
+          visibilityConfig: {
+            cloudWatchMetricsEnabled: true,
+            metricName: 'KnownBadInputsMetric',
+            sampledRequestsEnabled: true,
+          },
+        },
+        // ルール3: レート制限（同一IPから5分間に1,000リクエスト超過でブロック）
+        {
+          name: 'RateLimitRule',
+          priority: 3,
+          action: { block: {} },
+          statement: {
+            rateBasedStatement: {
+              limit: 1000,
+              aggregateKeyType: 'IP',
+            },
+          },
+          visibilityConfig: {
+            cloudWatchMetricsEnabled: true,
+            metricName: 'RateLimitMetric',
+            sampledRequestsEnabled: true,
+          },
+        },
+      ],
+    });
+
+    // 4. 作成した Web ACL を ALB に紐付け
+    new wafv2.CfnWebACLAssociation(this, 'EnsureAlbWafAssociation', {
+      resourceArn: alb.loadBalancerArn,
+      webAclArn: webAcl.attrArn,
     });
 
     // =================================================================
