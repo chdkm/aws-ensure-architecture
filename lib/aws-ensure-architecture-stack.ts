@@ -883,6 +883,57 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     );
 
     // =================================================================
+    // [Day 22 追加]: GitHub Actions + OIDC によるパスワードレスCI/CD基盤
+    // =================================================================
+
+    const githubOwner = '<ご自身のGitHubユーザー名>';
+    const githubRepo = 'aws-ensure-architecture';
+
+    // 1. GitHub用の OIDC プロバイダを作成
+    // （※1つのAWSアカウントに1つだけ作成可能。すでに存在する場合は fromOpenIdConnectProviderArn で参照する）
+    const githubOidcProvider = new iam.OpenIdConnectProvider(this, 'GitHubOidcProvider', {
+      url: '[https://token.actions.githubusercontent.com](https://token.actions.githubusercontent.com)',
+      clientIds: ['sts.amazonaws.com'],
+    });
+
+    // 2. GitHub Actions が引き受ける（AssumeRole）デプロイ用 IAM ロールを作成
+    const githubActionsDeployRole = new iam.Role(this, 'GitHubActionsDeployRole', {
+      roleName: 'ensure-github-actions-deploy-role',
+      description: 'IAM Role for GitHub Actions to run CDK diff and deploy via OIDC',
+      // ★ここがセキュリティの肝: 対象リポジトリからのリクエストのみを許可
+      assumedBy: new iam.WebIdentityPrincipal(
+        githubOidcProvider.openIdConnectProviderArn,
+        {
+          StringEquals: {
+            'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+          },
+          StringLike: {
+            // PR時のdiffとmainマージ時のdeployを許可するため、対象リポジトリ配下に限定
+            'token.actions.githubusercontent.com:sub': `repo:${githubOwner}/${githubRepo}:*`,
+          },
+        }
+      ),
+      maxSessionDuration: cdk.Duration.hours(1),
+    });
+
+    // 3. CDKのデプロイに必要な権限（CDK Bootstrapロールを引き受ける権限）を付与
+    // （※AdministratorAccessを直接付けるのではなく、CDK専用のBootstrapロール経由に限定する）
+    githubActionsDeployRole.addToPolicy(
+      new iam.PolicyStatement({
+        effect: iam.Effect.ALLOW,
+        actions: ['sts:AssumeRole'],
+        resources: [`arn:aws:iam::${this.account}:role/cdk-*`],
+      })
+    );
+
+    // GitHub Actions の Secrets / Variables に設定するためのロールARNを出力
+    new cdk.CfnOutput(this, 'GitHubActionsDeployRoleArn', {
+      value: githubActionsDeployRole.roleArn,
+      description: 'The IAM Role ARN for GitHub Actions OIDC',
+    });
+
+
+    // =================================================================
     // Day 24 - 25: Security & Observability (WAF, CloudWatch)
     // =================================================================
   }
