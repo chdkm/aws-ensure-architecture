@@ -27,8 +27,10 @@ import * as logs from 'aws-cdk-lib/aws-logs';
 import * as secretsmanager from 'aws-cdk-lib/aws-secretsmanager';
 import * as rds from 'aws-cdk-lib/aws-rds';
 import * as elasticache from 'aws-cdk-lib/aws-elasticache';
-// 既存のimportに以下を追加
 import * as wafv2 from 'aws-cdk-lib/aws-wafv2';
+// 既存のimportに以下を追加
+import * as cloudwatch from 'aws-cdk-lib/aws-cloudwatch';
+import * as cwActions from 'aws-cdk-lib/aws-cloudwatch-actions';
 
 export class AwsEnsureArchitectureStack extends cdk.Stack {
   constructor(scope: Construct, id: string, props?: cdk.StackProps) {
@@ -158,6 +160,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       runtime: lambda.Runtime.NODEJS_20_X,
       memorySize: 256,
       environment: { TABLE_NAME: appTable.tableName },
+      tracing: lambda.Tracing.ACTIVE, // ★[Day 21 追加]: AWS X-Ray による分散トレーシングを有効化
       bundling: { minify: true, sourceMap: true },
     });
     appTable.grantReadWriteData(apiHandler);
@@ -785,6 +788,99 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       resourceArn: alb.loadBalancerArn,
       webAclArn: webAcl.attrArn,
     });
+
+    // =================================================================
+    // [Day 21 追加]: 運用・監視層 (CloudWatch アラーム & ダッシュボード)
+    // =================================================================
+
+    // 1. アラート通知用のSNSトピックを作成（Slack連携やメール通知の起点）
+    const alertTopic = new sns.Topic(this, 'EnsureAlertTopic', {
+      topicName: 'ensure-alert-topic',
+      displayName: 'Ensure Architecture Alert Topic',
+    });
+
+    // 2. 最重要アラーム①: API Lambda のエラー検知
+    const lambdaErrorAlarm = new cloudwatch.Alarm(this, 'ApiLambdaErrorAlarm', {
+      alarmName: 'ensure-api-lambda-errors',
+      alarmDescription: 'API Lambda でエラーが発生しました',
+      metric: apiHandler.metricErrors({
+        period: cdk.Duration.minutes(5),
+        statistic: 'Sum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    lambdaErrorAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
+
+    // 3. 最重要アラーム②: ALB の 5xx エラー検知
+    const alb5xxAlarm = new cloudwatch.Alarm(this, 'Alb5xxErrorAlarm', {
+      alarmName: 'ensure-alb-5xx-errors',
+      alarmDescription: 'ALB で 5xx エラーが急増しています',
+      metric: alb.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT, {
+        period: cdk.Duration.minutes(5),
+        statistic: 'Sum',
+      }),
+      threshold: 5,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    alb5xxAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
+
+    // 4. 最重要アラーム③: SQS デッドレターキュー (DLQ) のメッセージ滞留検知
+    const dlqAlarm = new cloudwatch.Alarm(this, 'DeadLetterQueueAlarm', {
+      alarmName: 'ensure-dlq-messages-visible',
+      alarmDescription: 'DLQ に処理失敗メッセージが滞留しています。調査が必要です',
+      metric: deadLetterQueue.metricApproximateNumberOfMessagesVisible({
+        period: cdk.Duration.minutes(5),
+        statistic: 'Maximum',
+      }),
+      threshold: 1,
+      evaluationPeriods: 1,
+      treatMissingData: cloudwatch.TreatMissingData.NOT_BREACHING,
+    });
+    dlqAlarm.addAlarmAction(new cwActions.SnsAction(alertTopic));
+
+    // 5. システム全体の健康状態を一望する CloudWatch ダッシュボードを作成
+    const dashboard = new cloudwatch.Dashboard(this, 'EnsureDashboard', {
+      dashboardName: 'ensure-architecture-dashboard',
+    });
+
+    dashboard.addWidgets(
+      // 1段目: サーバーレス層（Lambda 実行回数 & エラー / レイテンシ）
+      new cloudwatch.GraphWidget({
+        title: 'API Lambda - Invocations & Errors',
+        left: [apiHandler.metricInvocations()],
+        right: [apiHandler.metricErrors()],
+        width: 12,
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'API Lambda - Duration (p95)',
+        left: [apiHandler.metricDuration({ statistic: 'p95' })],
+        width: 12,
+      }),
+      // 2段目: コンテナ層（ECS CPU/メモリ & ALB リクエスト数）
+      new cloudwatch.GraphWidget({
+        title: 'ECS Fargate - CPU & Memory Utilization (%)',
+        left: [ecsService.metricCpuUtilization(), ecsService.metricMemoryUtilization()],
+        width: 12,
+      }),
+      new cloudwatch.GraphWidget({
+        title: 'ALB - Request Count & 5xx Errors',
+        left: [alb.metrics.requestCount()],
+        right: [alb.metrics.httpCodeElb(elbv2.HttpCodeElb.ELB_5XX_COUNT)],
+        width: 12,
+      }),
+      // 3段目: 非同期層（SQS メインキュー & DLQ 滞留数）
+      new cloudwatch.GraphWidget({
+        title: 'SQS - Queue Depth (Main vs DLQ)',
+        left: [
+          mainQueue.metricApproximateNumberOfMessagesVisible(),
+          deadLetterQueue.metricApproximateNumberOfMessagesVisible(),
+        ],
+        width: 24,
+      })
+    );
 
     // =================================================================
     // Day 24 - 25: Security & Observability (WAF, CloudWatch)
