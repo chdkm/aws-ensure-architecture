@@ -101,6 +101,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       bucketName: `ensure-frontend-${this.account}-${this.region}`,
       encryption: s3.BucketEncryption.S3_MANAGED,
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL, // パブリックアクセスを完全ブロック
+      enforceSSL: true,
       
       // 【実務注意】本番環境ではRETAIN（保持）にしますが、本連載の検証環境では
       // スタック削除時にバケットごと綺麗に消せるように設定しておきます
@@ -157,7 +158,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       functionName: 'ensure-api-handler',
       entry: path.join(__dirname, '../src/handlers/hello.ts'),
       handler: 'handler',
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       memorySize: 256,
       environment: { TABLE_NAME: appTable.tableName },
       tracing: lambda.Tracing.ACTIVE, // ★[Day 21 追加]: AWS X-Ray による分散トレーシングを有効化
@@ -203,12 +204,14 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     const deadLetterQueue = new sqs.Queue(this, 'EnsureDeadLetterQueue', {
       queueName: 'ensure-async-dlq',
       retentionPeriod: cdk.Duration.days(14), // 調査用に最大14日間保持
+      enforceSSL: true,
     });
 
     // [Day 9 追加]: 2. メインのSQSキューの作成
     const mainQueue = new sqs.Queue(this, 'EnsureMainQueue', {
       queueName: 'ensure-async-queue',
       visibilityTimeout: cdk.Duration.seconds(180), // Lambdaタイムアウト(30秒) × 6倍
+      enforceSSL: true,
       deadLetterQueue: {
         queue: deadLetterQueue,
         maxReceiveCount: 3, // 3回処理に失敗したらDLQへ移動
@@ -225,7 +228,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       functionName: 'ensure-worker-handler',
       entry: path.join(__dirname, '../src/handlers/worker.ts'),
       handler: 'handler',
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       timeout: cdk.Duration.seconds(30), // SQSの可視性タイムアウトと整合させる
       memorySize: 256,
       bundling: { minify: true, sourceMap: true },
@@ -239,6 +242,8 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       })
     );
 
+    
+
     // =================================================================
     // [Day 10 追加]: SNS + SQS ファンアウト構成
     // =================================================================
@@ -246,6 +251,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     // 1. イベント配信のハブとなるSNSトピックを作成
     const eventTopic = new sns.Topic(this, 'EnsureEventTopic', {
       topicName: 'ensure-event-topic',
+      enforceSSL: true,
     });
 
     // 2. API用Lambda (apiHandler) にSNSトピックへの発行権限（Publish）を付与
@@ -256,6 +262,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     const analyticsDlq = new sqs.Queue(this, 'EnsureAnalyticsDlq', {
       queueName: 'ensure-analytics-dlq',
       retentionPeriod: cdk.Duration.days(14),
+      enforceSSL: true,
     });
 
     const analyticsQueue = new sqs.Queue(this, 'EnsureAnalyticsQueue', {
@@ -265,6 +272,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
         queue: analyticsDlq,
         maxReceiveCount: 3,
       },
+      enforceSSL: true,
     });
 
     // 4. 分析ワーカー用Lambdaの作成とイベントソースマッピング
@@ -272,7 +280,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       functionName: 'ensure-analytics-worker-handler',
       entry: path.join(__dirname, '../src/handlers/analytics-worker.ts'),
       handler: 'handler',
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       timeout: cdk.Duration.seconds(30),
       memorySize: 256,
       bundling: { minify: true, sourceMap: true },
@@ -331,7 +339,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       functionName: 'ensure-batch-worker-handler',
       entry: path.join(__dirname, '../src/handlers/batch-worker.ts'),
       handler: 'handler',
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       timeout: cdk.Duration.seconds(60),
       memorySize: 256,
       bundling: { minify: true, sourceMap: true },
@@ -354,7 +362,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       functionName: 'ensure-payment-handler',
       entry: path.join(__dirname, '../src/handlers/payment.ts'),
       handler: 'handler',
-      runtime: lambda.Runtime.NODEJS_20_X,
+      runtime: lambda.Runtime.NODEJS_24_X,
       timeout: cdk.Duration.seconds(15),
       memorySize: 256,
       bundling: { minify: true, sourceMap: true },
@@ -423,6 +431,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       definitionBody: sfn.DefinitionBody.fromChainable(workflowDefinition),
       stateMachineType: sfn.StateMachineType.STANDARD, // 厳密に1回実行＆履歴可視化
       timeout: cdk.Duration.minutes(5),
+      tracingEnabled: true,
     });
 
     // 6. API用Lambda (apiHandler) にステートマシン起動権限を付与（最小権限）
@@ -499,6 +508,8 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS }, // Private Subnetを指定
       assignPublicIp: false, // 外部から直接アクセスさせない
       circuitBreaker: { rollback: true }, // デプロイ失敗時に自動で前の正常版へロールバック
+      minHealthyPercent: 100,
+      maxHealthyPercent: 200,
     });
 
     // 5. ALB（Application Load Balancer）の作成（Public Subnetに配置）
@@ -797,6 +808,7 @@ export class AwsEnsureArchitectureStack extends cdk.Stack {
     const alertTopic = new sns.Topic(this, 'EnsureAlertTopic', {
       topicName: 'ensure-alert-topic',
       displayName: 'Ensure Architecture Alert Topic',
+      enforceSSL: true,
     });
 
     // 2. 最重要アラーム①: API Lambda のエラー検知
