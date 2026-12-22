@@ -1,0 +1,54 @@
+name: AWS CDK CI/CD Pipeline
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+# ★OIDCトークンを発行するために必須の権限設定
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ap-northeast-1
+
+jobs:
+  cdk-ci-cd:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript type check & Synth check
+        run: |
+          npx tsc --noEmit
+          npx cdk synth > /dev/null
+
+      # ★固定アクセスキーを使わず、OIDCで一時的なAWS認証情報を取得
+      - name: Configure AWS credentials via OIDC
+        if: ${{ vars.AWS_DEPLOY_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # PR作成時: 変更差分（cdk diff）を確認
+      - name: Run CDK Diff (on Pull Request)
+        if: github.event_name == 'pull_request' && vars.AWS_DEPLOY_ROLE_ARN != ''
+        run: npx cdk diff
+
+      # mainマージ時: 本番デプロイ（検証中の誤課金を防ぐため、実運用時にコメントアウトを解除して使用）
+      # - name: Run CDK Deploy (on Push to main)
+      #   if: github.event_name == 'push' && vars.AWS_DEPLOY_ROLE_ARN != ''
+      #   run: npx cdk deploy --require-approval never
